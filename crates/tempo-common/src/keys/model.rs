@@ -4,13 +4,15 @@ use alloy::primitives::Address;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-/// Wallet type: local (self-custodial EOA in OS keychain) or passkey (browser auth).
+/// Wallet type: local (self-custodial EOA in OS keychain), passkey (browser auth),
+/// or turnkey (remote signing via Turnkey API).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WalletType {
     #[default]
     Local,
     Passkey,
+    Turnkey,
 }
 
 impl WalletType {
@@ -19,6 +21,7 @@ impl WalletType {
         match self {
             Self::Local => "local",
             Self::Passkey => "passkey",
+            Self::Turnkey => "turnkey",
         }
     }
 }

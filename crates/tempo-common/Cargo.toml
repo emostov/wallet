@@ -13,8 +13,13 @@ categories = ["command-line-utilities"]
 [lints]
 workspace = true
 
+[features]
+default = []
+turnkey = ["dep:turnkey_client", "dep:async-trait", "dep:k256"]
+
 [dependencies]
 alloy.workspace = true
+async-trait = { workspace = true, optional = true }
 clap.workspace = true
 colored.workspace = true
 dirs.workspace = true
@@ -35,6 +40,8 @@ thiserror.workspace = true
 time.workspace = true
 tokio.workspace = true
 toon-format.workspace = true
+turnkey_client = { workspace = true, optional = true }
+k256 = { workspace = true, optional = true }
 toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

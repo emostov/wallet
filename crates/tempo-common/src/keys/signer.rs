@@ -31,9 +31,83 @@ pub fn parse_private_key_signer(pk_str: &str) -> Result<PrivateKeySigner, TempoE
     PrivateKeySigner::from_slice(&bytes).map_err(|_| KeyError::InvalidKeyFormat.into())
 }
 
+/// Backend that can produce ECDSA signatures.
+///
+/// Wraps either a local [`PrivateKeySigner`] (key material in-process) or a
+/// remote [`TurnkeySigner`](super::turnkey::TurnkeySigner) (key material in
+/// Turnkey's secure enclave, signing via API call).
+#[derive(Clone)]
+pub enum SignerBackend {
+    /// Local private key signer (key in memory).
+    Local(PrivateKeySigner),
+    /// Remote Turnkey signer (key in Turnkey enclave).
+    #[cfg(feature = "turnkey")]
+    Turnkey(super::turnkey::TurnkeySigner),
+}
+
+impl SignerBackend {
+    /// Return the Ethereum address for this signer.
+    #[must_use]
+    pub fn address(&self) -> Address {
+        match self {
+            Self::Local(s) => s.address(),
+            #[cfg(feature = "turnkey")]
+            Self::Turnkey(s) => alloy::signers::Signer::address(s),
+        }
+    }
+
+    /// Return a reference to the inner [`PrivateKeySigner`], if this is a
+    /// local signer.
+    ///
+    /// Returns `None` for remote (Turnkey) signers.
+    #[must_use]
+    pub fn as_private_key_signer(&self) -> Option<&PrivateKeySigner> {
+        match self {
+            Self::Local(s) => Some(s),
+            #[cfg(feature = "turnkey")]
+            Self::Turnkey(_) => None,
+        }
+    }
+
+    /// Clone the inner [`PrivateKeySigner`] if available.
+    ///
+    /// # Panics
+    ///
+    /// Panics if this is a Turnkey signer. Use [`as_private_key_signer`](Self::as_private_key_signer)
+    /// to check first, or use [`try_clone_local`](Self::try_clone_local).
+    #[must_use]
+    pub fn clone_local(&self) -> PrivateKeySigner {
+        match self {
+            Self::Local(s) => s.clone(),
+            #[cfg(feature = "turnkey")]
+            Self::Turnkey(_) => panic!("cannot extract PrivateKeySigner from Turnkey backend"),
+        }
+    }
+
+    /// Try to clone the inner [`PrivateKeySigner`].
+    ///
+    /// Returns `None` for remote (Turnkey) signers.
+    #[must_use]
+    pub fn try_clone_local(&self) -> Option<PrivateKeySigner> {
+        self.as_private_key_signer().cloned()
+    }
+
+    /// Whether this is a local (in-process) signer.
+    #[must_use]
+    pub const fn is_local(&self) -> bool {
+        matches!(self, Self::Local(_))
+    }
+}
+
+impl From<PrivateKeySigner> for SignerBackend {
+    fn from(s: PrivateKeySigner) -> Self {
+        Self::Local(s)
+    }
+}
+
 /// A loaded wallet signer ready for transaction signing.
 ///
-/// Bundles the private key signer, the resolved `TempoSigningMode`
+/// Bundles the signer backend, the resolved `TempoSigningMode`
 /// (direct or keychain), and the effective `from` address.
 ///
 /// The `signing_mode` always starts without `key_authorization` (optimistic:
@@ -49,9 +123,27 @@ pub struct Signer {
     /// Key authorization kept aside for on-demand provisioning retries.
     /// Always `None` for direct EOA signers.
     pub stored_key_authorization: Option<Box<SignedKeyAuthorization>>,
+    /// Optional Turnkey-backed signer for remote signing.
+    ///
+    /// When set, this is the authoritative signer backend.  The `signer`
+    /// field is still populated (with a dummy or matching local key) so
+    /// existing callsites that destructure `Signer` continue to compile.
+    #[cfg(feature = "turnkey")]
+    pub backend: Option<SignerBackend>,
 }
 
 impl Signer {
+    /// Return the signer backend. If a Turnkey backend is configured, returns
+    /// that; otherwise wraps the local [`PrivateKeySigner`].
+    #[must_use]
+    pub fn backend(&self) -> SignerBackend {
+        #[cfg(feature = "turnkey")]
+        if let Some(ref b) = self.backend {
+            return b.clone();
+        }
+        SignerBackend::Local(self.signer.clone())
+    }
+
     /// Returns a copy of this signer whose `signing_mode` includes the stored
     /// key authorization, so the next transaction atomically provisions the key.
     ///
@@ -75,6 +167,8 @@ impl Signer {
             signing_mode,
             from: self.from,
             stored_key_authorization: None,
+            #[cfg(feature = "turnkey")]
+            backend: self.backend.clone(),
         })
     }
 
@@ -151,7 +245,40 @@ impl Keystore {
             signing_mode,
             from,
             stored_key_authorization,
+            #[cfg(feature = "turnkey")]
+            backend: None,
         })
+    }
+}
+
+/// Construct a [`Signer`] from a Turnkey-backed signer and wallet address.
+///
+/// The resulting `Signer` uses `TempoSigningMode::Direct` and has no
+/// key authorization (Turnkey keys are already authorized via the Turnkey
+/// policy engine).
+///
+/// # Arguments
+///
+/// * `turnkey_signer` — A connected [`TurnkeySigner`](super::turnkey::TurnkeySigner).
+/// * `wallet_address` — The wallet address to use (typically the Turnkey key's
+///   derived Ethereum address).
+#[cfg(feature = "turnkey")]
+pub fn signer_from_turnkey(
+    turnkey_signer: super::turnkey::TurnkeySigner,
+    wallet_address: Address,
+) -> Signer {
+    // Create a placeholder PrivateKeySigner — it won't be used for actual
+    // signing when the Turnkey backend is present, but existing call sites
+    // that access `signer.signer` continue to compile.  We derive a
+    // throw-away key.  The address from this key is irrelevant.
+    let placeholder = PrivateKeySigner::random();
+
+    Signer {
+        signer: placeholder,
+        signing_mode: TempoSigningMode::Direct,
+        from: wallet_address,
+        stored_key_authorization: None,
+        backend: Some(SignerBackend::Turnkey(turnkey_signer)),
     }
 }
 
@@ -345,5 +472,18 @@ mod tests {
     #[test]
     fn test_parse_private_key_signer_wrong_length() {
         assert!(parse_private_key_signer("0xdeadbeef").is_err());
+    }
+
+    #[test]
+    fn test_signer_backend_local() {
+        let keys = Keystore::from_private_key(TEST_PRIVATE_KEY).unwrap();
+        let signer = keys.signer(NetworkId::Tempo).unwrap();
+        let backend = signer.backend();
+        assert!(backend.is_local());
+        assert!(backend.as_private_key_signer().is_some());
+        assert_eq!(
+            format!("{:#x}", backend.address()),
+            TEST_ADDRESS.to_lowercase()
+        );
     }
 }

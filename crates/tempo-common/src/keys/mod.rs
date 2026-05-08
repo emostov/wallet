@@ -5,9 +5,13 @@ mod io;
 mod keystore;
 mod model;
 mod signer;
+#[cfg(feature = "turnkey")]
+pub mod turnkey;
 
 pub use io::{take_keystore_load_summary, KeystoreLoadSummary};
 pub use keystore::Keystore;
 pub use model::{KeyEntry, WalletType};
 use model::{KeyType, StoredTokenLimit};
-pub use signer::{parse_private_key_signer, Signer};
+pub use signer::{parse_private_key_signer, SignerBackend, Signer};
+#[cfg(feature = "turnkey")]
+pub use signer::signer_from_turnkey;
